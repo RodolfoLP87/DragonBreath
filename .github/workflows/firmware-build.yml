@@ -67,6 +67,15 @@ jobs:
       - name: Test heater safety-trip decision (over-temp / fail-closed / watchdog)
         run: sh tests/run_heater_safety_host_test.sh
 
+      - name: Test bang-bang minimum SSR dwell
+        run: sh tests/run_heater_bangbang_host_test.sh
+
+      - name: Test chamber NTC moving average
+        run: sh tests/run_ntc_avg_host_test.sh
+
+      - name: Test stalled-heat latch
+        run: sh tests/run_heater_stall_host_test.sh
+
       - name: Test zero-cross duplicate-edge filter
         run: sh tests/run_fan_zc_host_test.sh
 

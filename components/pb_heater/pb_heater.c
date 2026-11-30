@@ -52,6 +52,12 @@ static float       s_fb_cut_c;          // guarded by s_mux — user foldback-cu
 static uint8_t     s_method;            // guarded by s_mux — pb_heater_method_t (control method)
 static bool        s_heat_intent;       // control-task only — bang-bang chamber hysteresis latch
                                         // (PB_HEATER_HYSTERESIS_C band, defined in pb_heater.h)
+static pb_heater_bb_dwell_t s_bb_dwell;  // control-task only — minimum SSR on/off dwell
+static pb_heater_stall_state_t s_stall;  // control-task only — stalled-heat window
+static int64_t     s_bb_min_on_us;       // guarded by s_mux — bang-bang minimum on time
+static int64_t     s_bb_min_off_us;      // guarded by s_mux — bang-bang minimum off time
+static int64_t     s_stall_window_us;    // guarded by s_mux — accumulated SSR-on time
+static float       s_stall_rise_c;       // guarded by s_mux — rise required inside that window
 
 // Persisted settings live in the shared app_nvs namespace (centi-°C / ms u32).
 #define NVS_NS             "app_nvs"
@@ -60,6 +66,10 @@ static bool        s_heat_intent;       // control-task only — bang-bang chamb
 #define KEY_COOL_REL_C     "cool_rel_c"      // u32 centi-°C — cooldown-purge release temp
 #define KEY_FB_CUT_C       "fb_cut_c"        // u32 centi-°C — foldback-cut override (0 = auto)
 #define KEY_HEAT_METHOD    "heat_method"     // u8 pb_heater_method_t (0=bangbang default, 1=pid)
+#define KEY_BB_ON_MS       "bb_on_ms"        // u32 ms — bang-bang minimum SSR on time
+#define KEY_BB_OFF_MS      "bb_off_ms"       // u32 ms — bang-bang minimum SSR off time
+#define KEY_STALL_MS       "stall_ms"        // u32 ms — stalled-heat on-time window
+#define KEY_STALL_RISE     "stall_rise"      // u32 centi-°C — rise required in that window
 #define KEY_FAULT_LATCH    "fault_latch"     // u8 0/1 — persisted safety-fault latch
 #define KEY_FAULT_CODE     "fault_code"      // u8 pb_fault_reason_t
 
@@ -77,6 +87,7 @@ static const char *const k_fault_str[PB_FAULT__COUNT] = {
     [PB_FAULT_INHIBITED]        = "inhibited",
     [PB_FAULT_EMERGENCY]        = "safety trip",
     [PB_FAULT_NVS_UNREADABLE]   = "persisted fault state unreadable",
+    [PB_FAULT_STALLED]          = PB_HEATER_FAULT_STALLED_STR,
 };
 
 const char *pb_heater_fault_str(pb_fault_reason_t code)
@@ -154,6 +165,8 @@ esp_err_t pb_heater_init(void)
     ssr_set(false);                  // guaranteed OFF before any request
     pb_heater_pid_reset(&s_pid);
     s_heat_intent = false;
+    pb_heater_bb_dwell_reset(&s_bb_dwell);
+    pb_heater_stall_reset(&s_stall);
     taskENTER_CRITICAL(&s_mux);
     s_method = PB_HEATER_METHOD_BANGBANG;   // safe default until load_config runs
     s_target_c = 0.0f;
@@ -171,6 +184,10 @@ esp_err_t pb_heater_init(void)
     s_comms_timeout_us = (int64_t)PB_HEATER_COMMS_TIMEOUT_MS_DEFAULT * 1000;
     s_cool_release_c = PB_HEATER_COOL_RELEASE_C_DEFAULT;
     s_fb_cut_c = 0.0f;   // auto (per-Rref default) until a user override is loaded/set
+    s_bb_min_on_us = (int64_t)PB_HEATER_BB_MIN_ON_MS_DEFAULT * 1000;
+    s_bb_min_off_us = (int64_t)PB_HEATER_BB_MIN_OFF_MS_DEFAULT * 1000;
+    s_stall_window_us = (int64_t)PB_HEATER_STALL_WINDOW_MS_DEFAULT * 1000;
+    s_stall_rise_c = PB_HEATER_STALL_RISE_C_DEFAULT;
     taskEXIT_CRITICAL(&s_mux);
 #ifdef CONFIG_PB_DEVBOARD_SAFE
     ESP_LOGW(TAG, "safe dev-board backend: relay GPIO compiled out");
@@ -228,6 +245,10 @@ void pb_heater_load_config(void)
     float    cool_c   = PB_HEATER_COOL_RELEASE_C_DEFAULT;
     float    fb_cut   = 0.0f;   // 0 = auto (per-Rref default)
     uint8_t  method   = PB_HEATER_METHOD_BANGBANG;   // default: v1.1.15 bang-bang
+    uint32_t bb_on_ms = PB_HEATER_BB_MIN_ON_MS_DEFAULT;
+    uint32_t bb_off_ms = PB_HEATER_BB_MIN_OFF_MS_DEFAULT;
+    uint32_t stall_ms = PB_HEATER_STALL_WINDOW_MS_DEFAULT;
+    float    stall_rise = PB_HEATER_STALL_RISE_C_DEFAULT;
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
         uint32_t v;
@@ -237,6 +258,10 @@ void pb_heater_load_config(void)
         if (nvs_get_u32(h, KEY_COOL_REL_C, &v) == ESP_OK)    cool_c   = centi_to_c(v);
         if (nvs_get_u32(h, KEY_FB_CUT_C, &v) == ESP_OK)      fb_cut   = centi_to_c(v);
         if (nvs_get_u8(h, KEY_HEAT_METHOD, &b) == ESP_OK)    method   = b;
+        if (nvs_get_u32(h, KEY_BB_ON_MS, &v) == ESP_OK)      bb_on_ms = v;
+        if (nvs_get_u32(h, KEY_BB_OFF_MS, &v) == ESP_OK)     bb_off_ms = v;
+        if (nvs_get_u32(h, KEY_STALL_MS, &v) == ESP_OK)      stall_ms = v;
+        if (nvs_get_u32(h, KEY_STALL_RISE, &v) == ESP_OK)    stall_rise = centi_to_c(v);
         nvs_close(h);
     }
     // Any unknown/corrupt method value falls back to the safe bang-bang default.
@@ -254,17 +279,26 @@ void pb_heater_load_config(void)
         if (fb_cut < PB_HEATER_FB_CUT_MIN_C) fb_cut = PB_HEATER_FB_CUT_MIN_C;
         if (fb_cut > PB_HEATER_FB_CUT_MAX_C) fb_cut = PB_HEATER_FB_CUT_MAX_C;
     }
+    bb_on_ms = pb_heater_clamp_bb_dwell_ms(bb_on_ms);
+    bb_off_ms = pb_heater_clamp_bb_dwell_ms(bb_off_ms);
+    stall_ms = pb_heater_clamp_stall_window_ms(stall_ms);
+    stall_rise = pb_heater_clamp_stall_rise_c(stall_rise);
     taskENTER_CRITICAL(&s_mux);
     s_max_target_c = max_c;
     s_comms_timeout_us = (int64_t)comms_ms * 1000;
     s_cool_release_c = cool_c;
     s_fb_cut_c = fb_cut;
     s_method = method;
+    s_bb_min_on_us = (int64_t)bb_on_ms * 1000;
+    s_bb_min_off_us = (int64_t)bb_off_ms * 1000;
+    s_stall_window_us = (int64_t)stall_ms * 1000;
+    s_stall_rise_c = stall_rise;
     if (s_target_c > s_max_target_c) s_target_c = s_max_target_c;
     taskEXIT_CRITICAL(&s_mux);
-    ESP_LOGI(TAG, "config: max_target=%.1fC comms_timeout=%ums cool_release=%.1fC fb_cut=%.1fC method=%s",
+    ESP_LOGI(TAG, "config: max_target=%.1fC comms_timeout=%ums cool_release=%.1fC fb_cut=%.1fC method=%s bb_on=%ums bb_off=%ums stall=%ums/%.1fC",
              max_c, (unsigned)comms_ms, cool_c, fb_cut,
-             method == PB_HEATER_METHOD_PID ? "pid" : "bangbang");
+             method == PB_HEATER_METHOD_PID ? "pid" : "bangbang",
+             (unsigned)bb_on_ms, (unsigned)bb_off_ms, (unsigned)stall_ms, stall_rise);
 }
 
 esp_err_t pb_heater_set_max_target_c(float max_c)
@@ -400,6 +434,93 @@ pb_heater_method_t pb_heater_get_method(void)
     uint8_t m = s_method;
     taskEXIT_CRITICAL(&s_mux);
     return (pb_heater_method_t)m;
+}
+
+static esp_err_t persist_u32(const char *key, uint32_t value)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) return ESP_FAIL;
+    esp_err_t err = nvs_set_u32(h, key, value);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err;
+}
+
+esp_err_t pb_heater_set_bb_min_on_ms(uint32_t ms)
+{
+    ms = pb_heater_clamp_bb_dwell_ms(ms);
+    taskENTER_CRITICAL(&s_mux);
+    s_bb_min_on_us = (int64_t)ms * 1000;
+    taskEXIT_CRITICAL(&s_mux);
+    (void)persist_u32(KEY_BB_ON_MS, ms);
+    ESP_LOGI(TAG, "bang-bang min on set to %u ms", (unsigned)ms);
+    return ESP_OK;
+}
+
+uint32_t pb_heater_get_bb_min_on_ms(void)
+{
+    taskENTER_CRITICAL(&s_mux);
+    int64_t us = s_bb_min_on_us;
+    taskEXIT_CRITICAL(&s_mux);
+    return (uint32_t)(us / 1000);
+}
+
+esp_err_t pb_heater_set_bb_min_off_ms(uint32_t ms)
+{
+    ms = pb_heater_clamp_bb_dwell_ms(ms);
+    taskENTER_CRITICAL(&s_mux);
+    s_bb_min_off_us = (int64_t)ms * 1000;
+    taskEXIT_CRITICAL(&s_mux);
+    (void)persist_u32(KEY_BB_OFF_MS, ms);
+    ESP_LOGI(TAG, "bang-bang min off set to %u ms", (unsigned)ms);
+    return ESP_OK;
+}
+
+uint32_t pb_heater_get_bb_min_off_ms(void)
+{
+    taskENTER_CRITICAL(&s_mux);
+    int64_t us = s_bb_min_off_us;
+    taskEXIT_CRITICAL(&s_mux);
+    return (uint32_t)(us / 1000);
+}
+
+esp_err_t pb_heater_set_stall_window_ms(uint32_t ms)
+{
+    ms = pb_heater_clamp_stall_window_ms(ms);
+    taskENTER_CRITICAL(&s_mux);
+    s_stall_window_us = (int64_t)ms * 1000;
+    taskEXIT_CRITICAL(&s_mux);
+    (void)persist_u32(KEY_STALL_MS, ms);
+    ESP_LOGI(TAG, "stall window set to %u ms", (unsigned)ms);
+    return ESP_OK;
+}
+
+uint32_t pb_heater_get_stall_window_ms(void)
+{
+    taskENTER_CRITICAL(&s_mux);
+    int64_t us = s_stall_window_us;
+    taskEXIT_CRITICAL(&s_mux);
+    return (uint32_t)(us / 1000);
+}
+
+esp_err_t pb_heater_set_stall_rise_c(float rise_c)
+{
+    if (!isfinite(rise_c)) return ESP_ERR_INVALID_ARG;
+    rise_c = pb_heater_clamp_stall_rise_c(rise_c);
+    taskENTER_CRITICAL(&s_mux);
+    s_stall_rise_c = rise_c;
+    taskEXIT_CRITICAL(&s_mux);
+    (void)persist_u32(KEY_STALL_RISE, c_to_centi(rise_c));
+    ESP_LOGI(TAG, "stall rise set to %.1f C", rise_c);
+    return ESP_OK;
+}
+
+float pb_heater_get_stall_rise_c(void)
+{
+    taskENTER_CRITICAL(&s_mux);
+    float rise = s_stall_rise_c;
+    taskEXIT_CRITICAL(&s_mux);
+    return rise;
 }
 
 void pb_heater_notify_link_alive(void)
@@ -626,12 +747,20 @@ void pb_heater_tick(void)          // control-task context; sole writer of s_on
     bool    latched;
     int64_t last_link;
     int64_t comms_timeout_us;
+    int64_t bb_min_on_us;
+    int64_t bb_min_off_us;
+    int64_t stall_window_us;
+    float   stall_rise_c;
     taskENTER_CRITICAL(&s_mux);
     target = s_target_c;
     control_chamber_c = s_control_chamber_c;
     latched = s_latched_off;
     last_link = s_last_link_us;
     comms_timeout_us = s_comms_timeout_us;
+    bb_min_on_us = s_bb_min_on_us;
+    bb_min_off_us = s_bb_min_off_us;
+    stall_window_us = s_stall_window_us;
+    stall_rise_c = s_stall_rise_c;
     taskEXIT_CRITICAL(&s_mux);
 
     const bool armed = (target > 0.0f);
@@ -641,6 +770,7 @@ void pb_heater_tick(void)          // control-task context; sole writer of s_on
     float ptc_c = 0.0f, chamber_c = 0.0f;
     pb_ntc_status_t ps = pb_ntc_read(PB_NTC_PTC, &ptc_c);
     pb_ntc_status_t cs = pb_ntc_read(PB_NTC_CHAMBER, &chamber_c);
+    const int64_t now_us = esp_timer_get_time();
 
     // All safety trips (over-temp cutoffs, fail-closed sensor faults, comms-loss
     // watchdog) are decided by the pure, host-tested pb_heater_eval_trip() so the
@@ -648,9 +778,11 @@ void pb_heater_tick(void)          // control-task context; sole writer of s_on
     // trusted only on a valid sensor; while armed, EITHER thermistor being anything
     // other than OK — OPEN, SHORT, or a UNINIT read error — is fail-closed (a blind
     // heater or unmonitored element must latch off), as is a comms deadman timeout.
+    // These checks use the instantaneous samples. The smoothed chamber temperature
+    // is not an input here.
     pb_fault_reason_t trip_code = pb_heater_eval_trip(
         ps == PB_NTC_OK, ptc_c, cs == PB_NTC_OK, chamber_c, armed,
-        (esp_timer_get_time() - last_link) > comms_timeout_us);
+        (now_us - last_link) > comms_timeout_us);
     if (trip_code != PB_FAULT_NONE) {
         trip(trip_code);
         return;
@@ -662,19 +794,23 @@ void pb_heater_tick(void)          // control-task context; sole writer of s_on
         s_heat_intent = false;   // drop the bang-bang + foldback latches so the next
         s_fb_cut      = false;   // arm starts clean rather than mid-cycle
         s_local_cut   = false;
+        pb_heater_bb_dwell_reset(&s_bb_dwell);
+        pb_heater_stall_reset(&s_stall);
         telemetry_set(0.0f, 0.0f, PB_HEATER_CONSTRAINT_OFF);
         return;
     }
 
     // Here: armed && !latched && cs==OK && ps==OK.
-    // Step 1 — select the process variable. Policy supplies a finite external value
-    // only for AUTO mode with fresh Bambu telemetry and the persisted preference on;
-    // NAN means use DragonBreath's local chamber NTC. Both sources feed this same PID
-    // path. Local sensors above remain authoritative for every safety decision.
+    // Step 1 — select the process variable. The local value is the smoothed
+    // chamber average (instant sample only until that average exists). Policy
+    // supplies a finite external value only for AUTO mode with fresh Bambu
+    // telemetry and the persisted preference on; NAN means use that local value.
+    // Instant local samples above remain authoritative for every safety decision.
+    const float smoothed_c = pb_ntc_smoothed_c(PB_NTC_CHAMBER);
+    const float local_reg_c = pb_heater_local_regulation_c(chamber_c, smoothed_c);
     bool external_regulation;
     float regulation_c = pb_heater_pid_process_variable(
-        chamber_c, control_chamber_c, &external_regulation);
-    pb_heater_pid_set_source(&s_pid, external_regulation);
+        local_reg_c, control_chamber_c, &external_regulation);
 
     // Step 2 — local chamber soft foldback for REMOTE regulation. The printer sensor
     // represents bulk chamber air, while DragonBreath's local chamber NTC can see much
@@ -707,64 +843,79 @@ void pb_heater_tick(void)          // control-task context; sole writer of s_on
     if (s_tick_method_prev != (int)use_pid) {
         pb_heater_pid_reset(&s_pid);
         s_heat_intent = false;
+        pb_heater_bb_dwell_reset(&s_bb_dwell);
         s_tick_method_prev = (int)use_pid;
     }
+    // After any method reset, so the source latch is not cleared again this tick.
+    // A real source change (local NTC vs external chamber) restarts the stall window.
+    if (pb_heater_pid_set_source(&s_pid, external_regulation))
+        pb_heater_stall_reset(&s_stall);
 
+    bool drive = false;
     if (!use_pid) {
-        // Bang-bang (v1.1.15): chamber hysteresis decides the base demand; the local
-        // and element foldback layers above still gate it, and the SSR is driven
-        // full on/off with no time-proportioning.
-        if (regulation_c < (target - PB_HEATER_HYSTERESIS_C))
-            s_heat_intent = true;
-        else if (regulation_c >= target)
-            s_heat_intent = false;
-        bool bb_drive = s_heat_intent && !safety_inhibited;
+        // Bang-bang: hysteresis on the smoothed (or external) chamber temperature,
+        // then a minimum full-on / full-off dwell so the SSR cannot chatter.
+        // Foldback still forces the output off immediately. This path never
+        // time-proportions the SSR or the TRIAC blower.
+        s_heat_intent = pb_heater_bangbang_intent(s_heat_intent, regulation_c, target);
+        drive = pb_heater_bangbang_command(&s_bb_dwell, s_heat_intent, safety_inhibited,
+                                           now_us, bb_min_on_us, bb_min_off_us);
         pb_heater_constraint_t bb_constraint = PB_HEATER_CONSTRAINT_NONE;
         if (s_fb_cut)                    bb_constraint = PB_HEATER_CONSTRAINT_ELEMENT_FOLDBACK;
         else if (s_local_cut)            bb_constraint = PB_HEATER_CONSTRAINT_LOCAL_FOLDBACK;
         else if (regulation_c >= target) bb_constraint = PB_HEATER_CONSTRAINT_TARGET_REACHED;
-        telemetry_set(bb_drive ? 1.0f : 0.0f, 1.0f, bb_constraint);
-        if (bb_drive != s_on) ssr_set(bb_drive);
+        telemetry_set(drive ? 1.0f : 0.0f, 1.0f, bb_constraint);
+    } else {
+
+        // PID / PTC (v1.1.16, opt-in). Advance the common chamber PID. If either local
+        // soft safety layer inhibits the requested output, hold integration while still
+        // updating the measurement/derivative history. The safety layers remain
+        // downstream and authoritative regardless of PID demand.
+        float duty = 0.0f;
+        bool pid_ok = pb_heater_pid_step(&s_pid, target, regulation_c,
+                                         !safety_inhibited, &duty);
+        if (!pid_ok) {
+            ESP_LOGE(TAG, "PID step rejected; forcing SSR off");
+            duty = 0.0f;
+        }
+
+        // The soft approach cap actually applied this step (rate-gated inside the PID
+        // step); 1.0 means unshaped. Reported so diagnostics can distinguish anti-
+        // overshoot damping from element/local foldback.
+        float approach_limit = s_pid.last_approach_cap;
+        pb_heater_constraint_t constraint = PB_HEATER_CONSTRAINT_NONE;
+        if (!pid_ok)
+            constraint = PB_HEATER_CONSTRAINT_PID_ERROR;
+        else if (s_fb_cut)
+            constraint = PB_HEATER_CONSTRAINT_ELEMENT_FOLDBACK;
+        else if (s_local_cut)
+            constraint = PB_HEATER_CONSTRAINT_LOCAL_FOLDBACK;
+        else if (regulation_c >= target)
+            constraint = PB_HEATER_CONSTRAINT_TARGET_REACHED;
+        else if (approach_limit < 1.0f && duty >= approach_limit - 0.0005f)
+            constraint = PB_HEATER_CONSTRAINT_APPROACH_LIMIT;
+
+        // This is the duty actually admitted to the SSR window after downstream
+        // thermal governors. Keep the underlying PID state private; diagnostics
+        // should report the command the actuator was allowed to receive.
+        float commanded_duty = safety_inhibited ? 0.0f : duty;
+        telemetry_set(commanded_duty, approach_limit, constraint);
+
+        // Opt-in PID only. Time-proportion through the slow SSR window: still plain
+        // on/off of a zero-cross SSR, not phase-angle PWM, and not a blower command.
+        drive = pb_heater_pid_window_on(&s_pid, commanded_duty, now_us);
+    }
+
+    // Stalled heat is a latched hazard, consulted only after the instant-sample
+    // safety trip above returned NONE. Off time does not count. A trip drops the
+    // SSR through the same persisted path as over-temp.
+    pb_fault_reason_t stall = pb_heater_stall_step(
+        &s_stall, drive, regulation_c, target, now_us, stall_window_us, stall_rise_c,
+        PB_HEATER_STALL_NEAR_C, PB_HEATER_STALL_DT_CAP_US);
+    pb_fault_reason_t fault = pb_heater_combine_faults(PB_FAULT_NONE, stall);
+    if (fault != PB_FAULT_NONE) {
+        trip(fault);
         return;
     }
-
-    // PID / PTC (v1.1.16, opt-in). Advance the common chamber PID. If either local
-    // soft safety layer inhibits the requested output, hold integration while still
-    // updating the measurement/derivative history. The safety layers remain
-    // downstream and authoritative regardless of PID demand.
-    float duty = 0.0f;
-    bool pid_ok = pb_heater_pid_step(&s_pid, target, regulation_c,
-                                     !safety_inhibited, &duty);
-    if (!pid_ok) {
-        ESP_LOGE(TAG, "PID step rejected; forcing SSR off");
-        duty = 0.0f;
-    }
-
-    // The soft approach cap actually applied this step (rate-gated inside the PID
-    // step); 1.0 means unshaped. Reported so diagnostics can distinguish anti-
-    // overshoot damping from element/local foldback.
-    float approach_limit = s_pid.last_approach_cap;
-    pb_heater_constraint_t constraint = PB_HEATER_CONSTRAINT_NONE;
-    if (!pid_ok)
-        constraint = PB_HEATER_CONSTRAINT_PID_ERROR;
-    else if (s_fb_cut)
-        constraint = PB_HEATER_CONSTRAINT_ELEMENT_FOLDBACK;
-    else if (s_local_cut)
-        constraint = PB_HEATER_CONSTRAINT_LOCAL_FOLDBACK;
-    else if (regulation_c >= target)
-        constraint = PB_HEATER_CONSTRAINT_TARGET_REACHED;
-    else if (approach_limit < 1.0f && duty >= approach_limit - 0.0005f)
-        constraint = PB_HEATER_CONSTRAINT_APPROACH_LIMIT;
-
-    // This is the duty actually admitted to the SSR window after downstream
-    // thermal governors. Keep the underlying PID state private; diagnostics
-    // should report the command the actuator was allowed to receive.
-    float commanded_duty = safety_inhibited ? 0.0f : duty;
-    telemetry_set(commanded_duty, approach_limit, constraint);
-
-    // Step 5 — time-proportion normalized duty through a slow 10 s window. This is
-    // still plain on/off drive of a zero-cross SSR; there is no phase cutting.
-    bool drive = pb_heater_pid_window_on(
-        &s_pid, commanded_duty, esp_timer_get_time());
     if (drive != s_on) ssr_set(drive);
 }

@@ -742,7 +742,7 @@ static esp_err_t settings_send(httpd_req_t *req)
     // Board's per-Rref foldback-cut default (shown as the slider's "auto" value).
     float fbdef_cut, fbdef_resume;
     pb_heater_foldback_thresholds(pb_ntc_rref_kohm(), &fbdef_cut, &fbdef_resume);
-    char buf[720];
+    char buf[1280];
     int n = snprintf(buf, sizeof buf,
         "{\"max\":%.1f,\"max_min\":%.1f,\"max_abs\":%.1f,"
         "\"comms_ms\":%u,\"comms_ms_min\":%u,\"comms_ms_max\":%u,"
@@ -751,7 +751,12 @@ static esp_err_t settings_send(httpd_req_t *req)
         "\"filter_temp\":%.1f,\"filter_temp_min\":%.1f,\"filter_temp_max\":%.1f,"
         "\"filter_auto\":%s,"
         "\"leds_enabled\":%s,"
-        "\"swap_thermistors\":%s,\"swap_thermistors_active\":%s}",
+        "\"swap_thermistors\":%s,\"swap_thermistors_active\":%s,"
+        "\"bb_on_ms\":%u,\"bb_on_ms_min\":%u,\"bb_on_ms_max\":%u,"
+        "\"bb_off_ms\":%u,\"bb_off_ms_min\":%u,\"bb_off_ms_max\":%u,"
+        "\"stall_ms\":%u,\"stall_ms_min\":%u,\"stall_ms_max\":%u,"
+        "\"stall_rise\":%.1f,\"stall_rise_min\":%.1f,\"stall_rise_max\":%.1f,"
+        "\"stall_near\":%.1f}",
         (double)pb_heater_get_max_target_c(),
         (double)PB_HEATER_MIN_TARGET_C,
         (double)PB_HEATER_ABS_MAX_TARGET_C,
@@ -771,7 +776,24 @@ static esp_err_t settings_send(httpd_req_t *req)
         pb_policy_get_filter_auto_enable() ? "true" : "false",
         pb_leds_get_enabled() ? "true" : "false",
         pb_ntc_get_swap_thermistors() ? "true" : "false",
-        pb_ntc_get_swap_thermistors_active() ? "true" : "false");
+        pb_ntc_get_swap_thermistors_active() ? "true" : "false",
+        (unsigned)pb_heater_get_bb_min_on_ms(),
+        (unsigned)PB_HEATER_BB_MIN_DWELL_MS_MIN,
+        (unsigned)PB_HEATER_BB_MIN_DWELL_MS_MAX,
+        (unsigned)pb_heater_get_bb_min_off_ms(),
+        (unsigned)PB_HEATER_BB_MIN_DWELL_MS_MIN,
+        (unsigned)PB_HEATER_BB_MIN_DWELL_MS_MAX,
+        (unsigned)pb_heater_get_stall_window_ms(),
+        (unsigned)PB_HEATER_STALL_WINDOW_MS_MIN,
+        (unsigned)PB_HEATER_STALL_WINDOW_MS_MAX,
+        (double)pb_heater_get_stall_rise_c(),
+        (double)PB_HEATER_STALL_RISE_C_MIN,
+        (double)PB_HEATER_STALL_RISE_C_MAX,
+        (double)PB_HEATER_STALL_NEAR_C);
+    if (n < 0 || n >= (int)sizeof buf) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "settings too long");
+        return ESP_FAIL;
+    }
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req, buf, n);
 }
@@ -810,17 +832,18 @@ static bool parse_u32(const char *s, uint32_t *out)
     return true;
 }
 
-// POST /settings?max=<C>&comms_ms=<ms>&cool_release=<C>&fb_cut=<C>&leds_enabled=<0|1>&swap_thermistors=<0|1> —
+// POST /settings?max=<C>&comms_ms=<ms>&cool_release=<C>&fb_cut=<C>&bb_on_ms=<ms>&bb_off_ms=<ms>&stall_ms=<ms>&stall_rise=<C>&leds_enabled=<0|1>&swap_thermistors=<0|1> —
 // update any subset. Auth-gated. Each field is optional; the safety values are
 // clamped to the safe envelope by pb_heater's setters (the ceiling can never
 // exceed 70 C; the comms deadman stays within [10s, 5min]; cool_release within
-// [30, 65]). leds_enabled toggles the status-LED master enable. At least one
-// recognized field must be present.
+// [30, 65]; bang-bang dwell within [10s, 120s]; stall window within [180s, 600s];
+// stall rise within [0.5, 2] °C). leds_enabled toggles the status-LED master
+// enable. At least one recognized field must be present.
 static esp_err_t settings_post(httpd_req_t *req)
 {
     if (auth_reject(req)) return ESP_OK;
 
-    char q[128];
+    char q[512];
     if (httpd_req_get_url_query_str(req, q, sizeof q) != ESP_OK) {
         // Fall back to a query-style body ("max=60&comms_ms=30000").
         int r = httpd_req_recv(req, q, sizeof q - 1);
@@ -852,6 +875,33 @@ static esp_err_t settings_post(httpd_req_t *req)
         float c;
         if (!parse_temp(v, &c)) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad fb_cut"); return ESP_FAIL; }
         pb_heater_set_fb_cut_c(c);   // 0 clears override -> auto; else clamps [90,104] + persists
+        applied = true;
+    }
+    if (httpd_query_key_value(q, "bb_on_ms", v, sizeof v) == ESP_OK) {
+        uint32_t ms;
+        if (!parse_u32(v, &ms)) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad bb_on_ms"); return ESP_FAIL; }
+        pb_heater_set_bb_min_on_ms(ms);   // clamps + persists; SSR stays full on/off
+        applied = true;
+    }
+    if (httpd_query_key_value(q, "bb_off_ms", v, sizeof v) == ESP_OK) {
+        uint32_t ms;
+        if (!parse_u32(v, &ms)) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad bb_off_ms"); return ESP_FAIL; }
+        pb_heater_set_bb_min_off_ms(ms);
+        applied = true;
+    }
+    if (httpd_query_key_value(q, "stall_ms", v, sizeof v) == ESP_OK) {
+        uint32_t ms;
+        if (!parse_u32(v, &ms)) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad stall_ms"); return ESP_FAIL; }
+        pb_heater_set_stall_window_ms(ms);
+        applied = true;
+    }
+    if (httpd_query_key_value(q, "stall_rise", v, sizeof v) == ESP_OK) {
+        float c;
+        if (!parse_temp(v, &c)) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad stall_rise"); return ESP_FAIL; }
+        if (pb_heater_set_stall_rise_c(c) != ESP_OK) {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad stall_rise");
+            return ESP_FAIL;
+        }
         applied = true;
     }
     // AUTO fan-only filtration band. filter_temp and filter_auto may arrive
@@ -894,7 +944,7 @@ static esp_err_t settings_post(httpd_req_t *req)
         applied = true;
     }
     if (!applied) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "no known settings (max, comms_ms, cool_release, fb_cut, filter_temp, filter_auto, leds_enabled, swap_thermistors)");
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "no known settings (max, comms_ms, cool_release, fb_cut, bb_on_ms, bb_off_ms, stall_ms, stall_rise, filter_temp, filter_auto, leds_enabled, swap_thermistors)");
         return ESP_FAIL;
     }
     return settings_send(req);   // echo the clamped result

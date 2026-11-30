@@ -270,7 +270,10 @@ These predate/sit beside the versioned control surface and are stable:
   `"cool_release","cool_release_min","cool_release_max",`
   `"fb_cut","fb_cut_default","fb_cut_min","fb_cut_max",`
   `"filter_temp","filter_temp_min","filter_temp_max","filter_auto","leds_enabled",`
-  `"swap_thermistors","swap_thermistors_active"}`.
+  `"swap_thermistors","swap_thermistors_active",`
+  `"bb_on_ms","bb_on_ms_min","bb_on_ms_max","bb_off_ms","bb_off_ms_min","bb_off_ms_max",`
+  `"stall_ms","stall_ms_min","stall_ms_max","stall_rise","stall_rise_min","stall_rise_max",`
+  `"stall_near"}`.
   Open (read-only, no side effects). `cool_release` is the cooldown-fan "cool down
   to" temperature (30–65 °C, default 40). `fb_cut` is the element-foldback cut
   (90–104 °C; `0` = auto → the per-Rref `fb_cut_default`). `filter_temp` (20–60 °C,
@@ -278,11 +281,16 @@ These predate/sit beside the versioned control surface and are stable:
   filtration band (standing — runs whenever enabled + Moonraker connected + bed
   setpoint ≥ `filter_temp`, independent of mode).
   `leds_enabled` is the status-LED master enable (bool, default `true`).
+  `bb_on_ms` and `bb_off_ms` are the bang-bang SSR minimum on and off times
+  (default 30000, clamp 10000–120000). The output stays fully on or fully off.
+  `stall_ms` (default 300000, clamp 180000–600000) and `stall_rise` (default 1.0,
+  clamp 0.5–2.0) are the stalled-heat window and required rise. `stall_near` is
+  the fixed 5 °C band inside which that check pauses; it is not settable.
 - `swap_thermistors` is the requested chamber/PTC input mapping for crossed JST
   connector assignments (bool, default
   `false`); `swap_thermistors_active` reports the mapping latched at boot. A
   changed selection is saved but requires a reboot to take effect.
-- `POST /settings?max=<°C>&comms_ms=<ms>&cool_release=<°C>&fb_cut=<°C>&filter_temp=<°C>&filter_auto=<0|1>&leds_enabled=<0|1>&swap_thermistors=<0|1>` — update any subset.
+- `POST /settings?max=<°C>&comms_ms=<ms>&cool_release=<°C>&fb_cut=<°C>&bb_on_ms=<ms>&bb_off_ms=<ms>&stall_ms=<ms>&stall_rise=<°C>&filter_temp=<°C>&filter_auto=<0|1>&leds_enabled=<0|1>&swap_thermistors=<0|1>` — update any subset.
   Auth-gated (`X-DragonBreath-Auth`). Safety values are clamped to the safe
   envelope server-side (the max-target ceiling can never exceed the absolute cap,
   the comms watchdog stays within its min/max) and the clamped effective values

@@ -257,7 +257,7 @@ others are disabled — there is exactly one controller.
 | POST | `/api/v2/command` | revision-aware OFF / POWER_ON / AUTO / DRYING / **FILTER** / fault-clear command |
 | POST | `/api/v2/heartbeat` | refresh exactly the device-issued active lease |
 | POST | `/api/v2/restart` · `/factory-reset` · `/boot-inactive` | maintenance: reboot, wipe to AP provisioning, boot the inactive OTA slot (revert to stock) |
-| GET/POST | `/settings` · `/api/v2/calibration` · `/api/v2/token` | runtime knobs + bounds (max target, comms watchdog, `cool_release`, `fb_cut`, `filter_temp`/`filter_auto`, LEDs); ±5 °C calibration; control token |
+| GET/POST | `/settings` · `/api/v2/calibration` · `/api/v2/token` | runtime knobs + bounds (max target, comms watchdog, `cool_release`, `fb_cut`, bang-bang `bb_on_ms`/`bb_off_ms`, stall `stall_ms`/`stall_rise`, `filter_temp`/`filter_auto`, LEDs); ±5 °C calibration; control token |
 | POST | `/update` | authenticated app-image OTA — accepts a DragonBreath **or** stock `panda_breath` image (revert); refused while heating |
 
 The alpha `/status`, `/target`, `/heartbeat`, and `/reset` routes are removed.
