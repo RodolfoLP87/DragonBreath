@@ -7,6 +7,22 @@ below into the GitHub Release notes.
 
 ## [Unreleased]
 
+### Added
+- **Bang-bang minimum SSR on/off time.** Default controller holds the heater
+  fully on or fully off for at least 30 s (configurable 10–120 s via
+  `bb_on_ms` / `bb_off_ms`) so a 1 °C band cannot chatter the relay. Not PWM.
+  Over-temp, sensor, comms, and foldback cuts still drop the SSR immediately.
+- **Chamber regulation on the 5-sample NTC average.** Safety cutoffs and
+  open/short detection keep the instantaneous sample.
+- **Stalled-heat latch** (`heater stalled`), persisted like the other hazard
+  trips. Default: 1 °C of rise within 5 min of accumulated SSR-on time, paused
+  within 5 °C of target. Window 3–10 min, rise 0.5–2 °C. Sized for a covered
+  Snapmaker U1, which has no Klipper `verify_heater`.
+
+### Changed
+- Stock Snapmaker U1 setup is documented as Moonraker AUTO and/or Klipper MQTT
+  config only, with no Klippy extra and no printer-firmware change.
+
 ## [1.1.19] - 2026-09-23
 
 ### Added

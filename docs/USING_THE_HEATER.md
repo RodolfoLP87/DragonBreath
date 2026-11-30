@@ -308,6 +308,72 @@ AUTO starts heating when the print becomes active, but it does not pause print
 start until the chamber is hot. Use slicer/Klipper control when a blocking heat
 soak is required.
 
+## Stock Snapmaker U1 (official firmware, official top cover)
+
+This is the setup that does **not** install a Klippy extra and does **not** change
+U1 firmware. Stock Klipper has no `verify_heater` for this chamber; DragonBreath's
+own stalled-heat latch is the watchdog (see [`SAFETY.md`](SAFETY.md)). Pick
+**one** owner below. Do not install `dragonbreath.py`, do not add
+`[heater_generic dragonbreath]`, and do not run AUTO and Klipper MQTT together.
+
+The official top cover slows the air and lets it stratify. Regulation follows a
+5-sample average of DragonBreath's chamber NTC (about 2.5 s), while the 105 °C
+and 85 °C cutoffs still use each instantaneous sample. Bang-bang, the default,
+holds the SSR fully on or fully off for at least 30 s so the relay cannot
+chatter. The TRIAC blower stays DragonBreath's existing on/off output; do not
+map it to a Klipper PWM fan.
+
+### AUTO over Moonraker
+
+DragonBreath opens its own Moonraker connection and applies the filament-zone
+target for the loaded material. The printer config does not grow a heater object.
+
+1. On the device, choose **Klipper / Moonraker** and set the U1's address. The
+   client uses Moonraker port **7125** unless you change it.
+2. Set **Filament zones** on the device for the materials you actually print.
+3. Leave any `[dragonbreath]` block out of the printer config. If that object is
+   present, AUTO steps aside.
+4. In the slicer, turn **Activate temperature control** off so the sliced file
+   contains no `M141` or `M191`. Stock Klipper does not define those macros, and
+   an unknown command aborts the print. Keep a chamber temperature in the
+   filament preset only as a record; AUTO does not read it from the G-code.
+5. Arm **AUTO** from the dashboard or the front-panel Auto button after every
+   boot. The device always boots with the heater off.
+6. From a machine on the printer LAN, `http://<u1>:7125/server/info` should
+   answer. If Moonraker rejects the device, add the device address to the
+   **existing** `[authorization]` `trusted_clients` list in the Moonraker config
+   the printer already loads. Do not replace that section, and do not rebind
+   Moonraker by reflashing the printer. If port 7125 is not reachable on the LAN
+   at all, AUTO cannot attach; that is a printer-config limit, not a device
+   firmware change.
+
+AUTO starts heating when a print is active and a zone matches. It does not pause
+the start G-code for a soak. With the cover on, expect a slow climb; the default
+stall window is 5 minutes of SSR-on time for a 1 °C rise, and it pauses once the
+chamber is within 5 °C of target.
+
+### Klipper MQTT (config edits only)
+
+Use this when start G-code must send a target and the printer cannot take a
+Klippy extra. It needs an MQTT broker **you already run** (stock U1 firmware is
+not assumed to include Mosquitto).
+
+1. On the device, choose **Klipper MQTT** and save the broker, credentials,
+   Moonraker instance name, and topic.
+2. Open `http://<dragonbreath>/km-config`. Paste the generated blocks into the
+   `moonraker.conf` and `printer.cfg` includes the U1 already loads, and apply
+   the Mosquitto ACL on the broker. Restart Moonraker and Klipper.
+3. The generated `M141` writes the `DRAGONBREATH` macro. The generated `M191`
+   sets the same target and **does not wait** — there is no `heater_generic`
+   sensor for `TEMPERATURE_WAIT`. Do not add one, and do not copy a file into
+   `klippy/extras`.
+4. Call `M141 S{overall_chamber_temperature}` from the slicer start G-code and
+   `M141 S0` at the end, the same places described in the worked example below.
+   Skip `M191` unless you accept that it returns immediately.
+5. There is still no Klipper `verify_heater`. A heater that is commanded on and
+   does not warm the chamber latches on the device (`heater stalled`) and stays
+   latched across a power cycle until an explicit clear.
+
 ## Worked example: Snapmaker U1 / PAXX Orca profile
 
 This is the concrete, **live-validated** set of edits for the U1 / PAXX Orca profile,

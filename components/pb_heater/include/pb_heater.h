@@ -11,6 +11,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <math.h>
 #include "esp_err.h"
 
 // Machine-readable fault cause. Persisted across reboot as a u8 (see
@@ -28,9 +29,14 @@ typedef enum {
     PB_FAULT_INHIBITED,           // permanent inhibit (reboot-only)
     PB_FAULT_EMERGENCY,           // generic external emergency_off trip
     PB_FAULT_NVS_UNREADABLE,      // boot fail-safe: persisted fault state unreadable
+    PB_FAULT_STALLED,             // heater commanded on, chamber did not rise
     PB_FAULT__COUNT               // sentinel: any stored code >= this is treated as
                                   // corrupt and mapped to a generic latched fault
 } pb_fault_reason_t;
+
+// Stable API text for PB_FAULT_STALLED. pb_heater.c's fault table uses this
+// macro so the persisted cause and the host test share one string.
+#define PB_HEATER_FAULT_STALLED_STR "heater stalled"
 
 // Read-only control telemetry for diagnostics and hardware validation. These
 // values describe DragonBreath's product-owned control path; dc_pid remains a
@@ -230,6 +236,208 @@ static inline pb_fault_reason_t pb_heater_eval_trip(
     return PB_FAULT_NONE;
 }
 
+// Instant safety outranks a stalled-heat result from the same tick. Over-temp,
+// a failed sensor, and the comms watchdog latch with their own cause; stall is
+// only the cause when those checks are clear.
+static inline pb_fault_reason_t pb_heater_combine_faults(pb_fault_reason_t safety,
+                                                         pb_fault_reason_t stall)
+{
+    if (safety != PB_FAULT_NONE) return safety;
+    return stall;
+}
+
+// Local chamber temperature used for set-point regulation. A finite smoothed
+// sample wins; the instantaneous sample is the fallback before the average has
+// a reading. Over-temp and open/short detection do not call this.
+static inline float pb_heater_local_regulation_c(float instant_c, float smoothed_c)
+{
+    if (isfinite(smoothed_c)) return smoothed_c;
+    return instant_c;
+}
+
+// Bang-bang minimum SSR dwell. The floor stops a 500 ms tick from chattering the
+// relay; it cannot be configured to zero. The ceiling bounds how long a met
+// target can be held on after the chamber has already arrived. Defaults match
+// the PID window: the covered-chamber time constant is minutes, so 30 s of
+// extra on-time is a fraction of a degree at the measured ~0.014 °C/s climb.
+#define PB_HEATER_BB_MIN_ON_MS_DEFAULT   30000u
+#define PB_HEATER_BB_MIN_OFF_MS_DEFAULT  30000u
+#define PB_HEATER_BB_MIN_DWELL_MS_MIN    10000u
+#define PB_HEATER_BB_MIN_DWELL_MS_MAX    120000u
+
+static inline uint32_t pb_heater_clamp_bb_dwell_ms(uint32_t ms)
+{
+    if (ms < PB_HEATER_BB_MIN_DWELL_MS_MIN) return PB_HEATER_BB_MIN_DWELL_MS_MIN;
+    if (ms > PB_HEATER_BB_MIN_DWELL_MS_MAX) return PB_HEATER_BB_MIN_DWELL_MS_MAX;
+    return ms;
+}
+
+// 1 °C hysteresis. Inside the band the previous demand is held.
+static inline bool pb_heater_bangbang_intent(bool prev_intent, float regulation_c,
+                                              float target_c)
+{
+    if (regulation_c < (target_c - PB_HEATER_HYSTERESIS_C)) return true;
+    if (regulation_c >= target_c) return false;
+    return prev_intent;
+}
+
+// Regulation demand after the minimum on/off dwell. This is the demand only;
+// a safety inhibit must still be able to force the SSR off (see
+// pb_heater_bangbang_command). The first sample follows `heat_intent`
+// immediately so a new session is not delayed by the minimum off-time. A
+// backwards clock restarts the dwell and holds the current demand.
+typedef struct {
+    bool initialized;
+    bool drive;
+    int64_t since_us;
+} pb_heater_bb_dwell_t;
+
+static inline void pb_heater_bb_dwell_reset(pb_heater_bb_dwell_t *st)
+{
+    if (!st) return;
+    st->initialized = false;
+    st->drive = false;
+    st->since_us = 0;
+}
+
+static inline bool pb_heater_bb_dwell_step(pb_heater_bb_dwell_t *st, bool heat_intent,
+                                           int64_t now_us, int64_t min_on_us,
+                                           int64_t min_off_us)
+{
+    if (!st) return false;
+    if (min_on_us < 0) min_on_us = 0;
+    if (min_off_us < 0) min_off_us = 0;
+    if (!st->initialized) {
+        st->initialized = true;
+        st->drive = heat_intent;
+        st->since_us = now_us;
+        return st->drive;
+    }
+    if (now_us < st->since_us) {
+        st->since_us = now_us;
+        return st->drive;
+    }
+    const int64_t elapsed = now_us - st->since_us;
+    bool next = st->drive;
+    if (st->drive) {
+        if (!heat_intent && elapsed >= min_on_us) next = false;
+    } else if (heat_intent && elapsed >= min_off_us) {
+        next = true;
+    }
+    if (next != st->drive) {
+        st->drive = next;
+        st->since_us = now_us;
+    }
+    return st->drive;
+}
+
+// Full-on or full-off SSR command. `safety_inhibited` (element or local
+// foldback) forces off immediately and does not start a minimum-off dwell, so
+// a cut cannot be extended by the anti-chatter timer. Never a duty cycle.
+static inline bool pb_heater_bangbang_command(pb_heater_bb_dwell_t *st, bool heat_intent,
+                                              bool safety_inhibited, int64_t now_us,
+                                              int64_t min_on_us, int64_t min_off_us)
+{
+    const bool demand = pb_heater_bb_dwell_step(st, heat_intent, now_us, min_on_us, min_off_us);
+    return demand && !safety_inhibited;
+}
+
+// Stalled-heat detector. While the SSR is commanded on, below the near-target
+// band, the chamber must rise by `rise_c` within `window_us` of accumulated
+// on-time. Off time (bang-bang dwell, PID off-portion, element foldback) does
+// not count and does not erase progress. Reaching the near band drops the
+// window so a loss-limited settle is not a fault. One sample's dt is capped so
+// a single clock gap cannot complete the window.
+//
+// Defaults are set for a Snapmaker U1 with the official cover, where a
+// foldback-limited climb runs about 0.014 °C/s. 1 °C in 300 s of actual on-time
+// is roughly a quarter of that rate, so a flat heater trips and a slow healthy
+// chamber does not. The most sensitive legal pair (2 °C in 180 s) is still
+// under 0.014 °C/s. The 5 °C near band matches the chamber verify_heater
+// example and the M191 release margin: inside it, the gain check pauses.
+#define PB_HEATER_STALL_WINDOW_MS_DEFAULT  300000u
+#define PB_HEATER_STALL_WINDOW_MS_MIN      180000u
+#define PB_HEATER_STALL_WINDOW_MS_MAX      600000u
+#define PB_HEATER_STALL_RISE_C_DEFAULT     1.0f
+#define PB_HEATER_STALL_RISE_C_MIN         0.5f
+#define PB_HEATER_STALL_RISE_C_MAX         2.0f
+#define PB_HEATER_STALL_NEAR_C             5.0f
+#define PB_HEATER_STALL_DT_CAP_US          5000000LL
+
+static inline uint32_t pb_heater_clamp_stall_window_ms(uint32_t ms)
+{
+    if (ms < PB_HEATER_STALL_WINDOW_MS_MIN) return PB_HEATER_STALL_WINDOW_MS_MIN;
+    if (ms > PB_HEATER_STALL_WINDOW_MS_MAX) return PB_HEATER_STALL_WINDOW_MS_MAX;
+    return ms;
+}
+
+static inline float pb_heater_clamp_stall_rise_c(float rise_c)
+{
+    if (!isfinite(rise_c)) return PB_HEATER_STALL_RISE_C_DEFAULT;
+    if (rise_c < PB_HEATER_STALL_RISE_C_MIN) return PB_HEATER_STALL_RISE_C_MIN;
+    if (rise_c > PB_HEATER_STALL_RISE_C_MAX) return PB_HEATER_STALL_RISE_C_MAX;
+    return rise_c;
+}
+
+typedef struct {
+    bool have_time;
+    int64_t last_us;
+    bool watching;
+    float baseline_c;
+    int64_t on_us;
+} pb_heater_stall_state_t;
+
+static inline void pb_heater_stall_reset(pb_heater_stall_state_t *st)
+{
+    if (!st) return;
+    st->have_time = false;
+    st->last_us = 0;
+    st->watching = false;
+    st->baseline_c = 0.0f;
+    st->on_us = 0;
+}
+
+static inline pb_fault_reason_t pb_heater_stall_step(
+    pb_heater_stall_state_t *st, bool commanded_on, float chamber_c, float target_c,
+    int64_t now_us, int64_t window_us, float rise_c, float near_c, int64_t dt_cap_us)
+{
+    if (!st) return PB_FAULT_NONE;
+
+    int64_t dt = 0;
+    if (st->have_time && now_us >= st->last_us) {
+        dt = now_us - st->last_us;
+        if (dt_cap_us > 0 && dt > dt_cap_us) dt = dt_cap_us;
+    }
+    st->last_us = now_us;
+    st->have_time = true;
+
+    if (!commanded_on || !isfinite(chamber_c) || !isfinite(target_c) || target_c <= 0.0f
+        || !isfinite(rise_c) || rise_c <= 0.0f || window_us <= 0)
+        return PB_FAULT_NONE;
+
+    if (isfinite(near_c) && chamber_c >= (target_c - near_c)) {
+        st->watching = false;
+        st->on_us = 0;
+        return PB_FAULT_NONE;
+    }
+
+    if (!st->watching) {
+        st->watching = true;
+        st->baseline_c = chamber_c;
+        st->on_us = 0;
+        return PB_FAULT_NONE;
+    }
+
+    st->on_us += dt;
+    if (chamber_c >= st->baseline_c + rise_c) {
+        st->baseline_c = chamber_c;
+        st->on_us = 0;
+        return PB_FAULT_NONE;
+    }
+    if (st->on_us >= window_us) return PB_FAULT_STALLED;
+    return PB_FAULT_NONE;
+}
+
 // Bring up the SSR GPIO in a guaranteed-OFF state. Call before anything can
 // request heat. Idempotent.
 esp_err_t pb_heater_init(void);
@@ -294,15 +502,34 @@ float     pb_heater_get_fb_cut_c(void);
 esp_err_t          pb_heater_set_method(pb_heater_method_t method);
 pb_heater_method_t pb_heater_get_method(void);
 
+// Bang-bang minimum SSR on/off time. Setters clamp to
+// [BB_MIN_DWELL_MS_MIN, BB_MIN_DWELL_MS_MAX] and persist. The command stays
+// full on or full off; these timers are not a PWM period.
+esp_err_t pb_heater_set_bb_min_on_ms(uint32_t ms);
+uint32_t  pb_heater_get_bb_min_on_ms(void);
+esp_err_t pb_heater_set_bb_min_off_ms(uint32_t ms);
+uint32_t  pb_heater_get_bb_min_off_ms(void);
+
+// Stalled-heat window and required rise. Setters clamp to the ranges above and
+// persist. The near-target band (PB_HEATER_STALL_NEAR_C) is fixed. A trip
+// latches PB_FAULT_STALLED through the same persisted hazard path as over-temp.
+esp_err_t pb_heater_set_stall_window_ms(uint32_t ms);
+uint32_t  pb_heater_get_stall_window_ms(void);
+esp_err_t pb_heater_set_stall_rise_c(float rise_c);
+float     pb_heater_get_stall_rise_c(void);
+
 // Feed the comms watchdog: call whenever a live controller link is confirmed
 // (Moonraker connected, or a fresh command). If not called within
 // pb_heater_get_comms_timeout_ms() while heating, the heater latches off.
 void pb_heater_notify_link_alive(void);
 
-// Periodic control tick (call at ~2 Hz). Reads the local chamber + PTC temps,
-// enforces all safety cutoffs from those local sensors, and drives the SSR from
-// the shared dc_pid controller using the optional external regulation temperature
-// when one is supplied (otherwise the local chamber NTC is the process variable).
+// Periodic control tick (call at ~2 Hz). Reads the local chamber + PTC temps and
+// enforces every safety cutoff from those instantaneous samples. Set-point
+// regulation uses the smoothed local chamber temperature (or the optional
+// external chamber temperature when one is supplied). Bang-bang drives the SSR
+// fully on or fully off with a minimum dwell; PID time-proportioning is opt-in
+// and is still on/off segments, not phase-angle PWM. The TRIAC blower is not
+// driven here.
 void pb_heater_tick(void);
 
 // Immediate, latching shutoff. Clears the target and latches off. Heat stays off

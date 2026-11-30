@@ -37,6 +37,25 @@ guarantee** — no firmware can promise the absence of every fault.
   clamped to `[PB_HEATER_COMMS_TIMEOUT_MS_MIN, …_MAX]`; never disabled or beyond
   5 min) — latch off. (The device can't tell "idle hold" from "controller crashed",
   so a live link must be refreshed via `pb_heater_notify_link_alive()`.)
+- **Bang-bang minimum SSR dwell** → the default controller holds the heater
+  **fully on or fully off** for at least `bb_on_ms` / `bb_off_ms` (**30 s** each,
+  clamp **10–120 s**, never 0). This stops a noisy 1 °C band from chattering the
+  SSR on the 500 ms tick. It is not PWM, and it does not drive the TRIAC blower.
+  Over-temp, sensor-fault, comms-loss, and both foldback cuts still force the SSR
+  off immediately; the dwell does not delay them. A new heat session may turn on
+  immediately — the minimum off-time applies after a regulation turn-off, not
+  before the first on.
+- **Smoothed regulation** → bang-bang and PID follow the 5-sample chamber average
+  (`pb_ntc_smoothed_c`, 2.5 s at the 2 Hz tick), or the external chamber
+  temperature when one is selected. The 105 °C / 85 °C cutoffs and open/short
+  detection keep using the **instantaneous** sample from `pb_ntc_read`.
+- **Stalled-heat latch** → if the SSR is commanded on for `stall_ms` of
+  accumulated on-time (**5 min** default, clamp **3–10 min**) and the regulated
+  chamber temperature has not risen by `stall_rise` (**1 °C** default, clamp
+  **0.5–2 °C**), and the chamber is not already within **5 °C** of target, the
+  heater latches off with `heater stalled`. Time the SSR is commanded off
+  (dwell, PID off-portion, foldback) does not count and does not erase progress.
+  See below for why these defaults are this loose.
 - **Set-point clamp** → target capped at the runtime `max` ceiling (default 70 °C),
   itself hard-bounded by `PB_HEATER_ABS_MAX_TARGET_C` (70 °C) — a target can never
   exceed the absolute cap regardless of settings.
@@ -104,9 +123,33 @@ of a redundant panic. The clear only succeeds if the underlying condition has
 recovered — the next control tick re-evaluates safety and re-latches if the trip
 still holds, so an accidental press cannot revive an unsafe device.
 
+## Stalled-heat defaults (covered Snapmaker U1)
+Stock U1 firmware has no Klipper `verify_heater` on this chamber, so the latch
+above is the watchdog. The numbers are deliberately loose for an official top
+cover:
+
+- Bench notes in the PID path put a foldback-limited climb at about **0.014 °C/s**
+  (~0.8 °C/min). One degree of real rise therefore takes on the order of **70 s**
+  of heat, longer when the element foldback is cycling the SSR off.
+- The default pair asks for **1 °C in 300 s of SSR-on time**, about **0.003 °C/s**
+  — roughly a quarter of that measured climb. A flat or falling chamber trips. A
+  slow but healthy covered chamber does not.
+- The tightest *allowed* pair is 2 °C in 180 s (**0.011 °C/s**), still under the
+  measured climb, so a user cannot configure a hair-trigger that a working U1
+  fails. The check cannot be disabled (the window cannot go to 0, and the rise
+  cannot go to 0).
+- Inside **5 °C** of target the gain check pauses. That matches the chamber
+  `verify_heater` hysteresis used in the distribution example and the `M191`
+  `S-5` release: a cover that settles a few degrees short under losses is not a
+  stalled heater. The 85 °C chamber cutoff and the 70 °C target cap are unchanged.
+
+A latched stall is cleared the same way as any other hazard trip (explicit clear
+after the cause is gone). The next tick re-latches if the heater is commanded on
+again and the chamber still does not rise.
+
 ## Persistent fault latch (survives a power cycle)
 A **hazard-driven** safety trip — PTC/chamber over-temp, a sensor fault while
-heating, or the comms-loss watchdog — is written to NVS on the latching
+heating, the comms-loss watchdog, or stalled heat — is written to NVS on the latching
 transition and **restored at boot**. A device that tripped and then lost power
 comes back up **heater-OFF with heat/mode commands inhibited**, rather than
 silently ready to heat, and stays that way until an **explicit** clear after the

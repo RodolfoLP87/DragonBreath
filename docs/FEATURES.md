@@ -68,6 +68,11 @@ Defense-in-depth — see [`SAFETY.md`](SAFETY.md) for the full model.
 - **Comms-loss watchdog:** if the controlling client goes silent while heating,
   the heater latches off. Runtime-configurable within **10 s – 5 min** (never
   disabled or extended past 5 min).
+- **Bang-bang dwell and stalled heat:** the default controller holds the SSR
+  fully on or fully off for at least 30 s (10–120 s). Regulation uses the
+  5-sample chamber average; cutoffs and open/short detection stay on the
+  instantaneous sample. A heater commanded on for 5 min of on-time without a
+  1 °C rise, and not already within 5 °C of target, latches `heater stalled`.
 - **Boot-OFF / no auto-resume**, single-writer SSR, latched faults require an
   explicit clear, and a permanent inhibit if the control-loop watchdog can't be
   armed (reboot-only).
@@ -81,6 +86,10 @@ Defense-in-depth — see [`SAFETY.md`](SAFETY.md) for the full model.
   the residual-heat purge releases here (engages one 3 °C band above it).
 - **Element-foldback cut** (`fb_cut`) — default auto (per-Rref); override 90–104 °C.
   Advanced/experts-only — see `tools/diag.py`. Never exceeds 104 °C.
+- **Bang-bang minimum on/off** (`bb_on_ms`, `bb_off_ms`) — default 30 s, clamp
+  10–120 s. Full on or full off only.
+- **Stalled-heat window** (`stall_ms`, `stall_rise`) — default 5 min and 1 °C,
+  clamp 3–10 min and 0.5–2 °C. Pauses within 5 °C of target. Latches and persists.
 - **Filtration band** — `filter_temp` (default 30 °C, 20–60 °C) + `filter_auto`
   (on/off, **default off** — opt-in) control the fan-only filtration band. It is a
   **standing** band (stock-shaped): once enabled, whenever Moonraker is connected the

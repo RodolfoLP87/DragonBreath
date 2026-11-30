@@ -41,6 +41,23 @@ shows *"AUTO paused — Klipper helper is active"*). Remove the helper's active
 - **Want AUTO?** Don't install (or disable) the `dragonbreath-klipper` helper.
 - **Want slicer / start-macro control?** Install the helper — AUTO steps aside on its own.
 
+### Stock Snapmaker U1
+
+Official U1 firmware is not modified, and it does not take a Klippy extra. On
+that printer, with the official top cover, the two config-only choices are:
+
+- **AUTO over Moonraker** — DragonBreath connects to the printer's Moonraker
+  (port 7125) and follows filament zones. No `[dragonbreath]` object and no
+  `M141`/`M191` in the sliced file. If Moonraker uses an authorization list, add
+  the device to the existing `trusted_clients` entries.
+- **Klipper MQTT** — `moonraker.conf` and `printer.cfg` macros only, generated
+  from `/km-config`, plus a broker that is not part of the U1 image. `M141`
+  sets the target. `M191` does not wait. There is no `[heater_generic]` and no
+  Klipper `verify_heater`; the device's stalled-heat latch is the watchdog.
+
+Do not run those two at once, and do not add the `dragonbreath-klipper` extra on
+a stock image. The recipe is in [`USING_THE_HEATER.md`](USING_THE_HEATER.md).
+
 ## Switching sources — and why there's an Unbind
 
 Because only one source owns the heater, moving control from a printer to Home

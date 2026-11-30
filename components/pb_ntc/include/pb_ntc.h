@@ -10,6 +10,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <math.h>
 #include "esp_err.h"
 
 typedef enum {
@@ -57,6 +58,49 @@ esp_err_t pb_ntc_init(void);
 // floating strap resolves to the fail-safe default). 0 before pb_ntc_init().
 int pb_ntc_rref_kohm(void);
 
+// 5-sample moving average. At the 2 Hz control tick this is 2.5 s of chamber
+// temperature: enough to dilute a one-sample NTC spike, short beside the
+// chamber time constant. pb_ntc_read() returns the instantaneous sample for
+// safety cutoffs and open/short detection, and on PB_NTC_OK pushes that sample
+// here. Regulation and display both read pb_ntc_smoothed_c().
+#define PB_NTC_AVG_WINDOW 5
+
+typedef struct {
+    float samples[PB_NTC_AVG_WINDOW];
+    int count;
+    int idx;
+} pb_ntc_avg_t;
+
+static inline void pb_ntc_avg_reset(pb_ntc_avg_t *avg)
+{
+    if (!avg) return;
+    for (int i = 0; i < PB_NTC_AVG_WINDOW; i++) avg->samples[i] = 0.0f;
+    avg->count = 0;
+    avg->idx = 0;
+}
+
+static inline float pb_ntc_avg_mean(const pb_ntc_avg_t *avg)
+{
+    if (!avg || avg->count <= 0) return NAN;
+    float sum = 0.0f;
+    int n = avg->count;
+    if (n > PB_NTC_AVG_WINDOW) n = PB_NTC_AVG_WINDOW;
+    for (int i = 0; i < n; i++) sum += avg->samples[i];
+    return sum / (float)n;
+}
+
+// Push one finite sample and return the updated mean. A non-finite sample is
+// ignored so a fault reading cannot enter the regulation average.
+static inline float pb_ntc_avg_push(pb_ntc_avg_t *avg, float sample)
+{
+    if (!avg) return NAN;
+    if (!isfinite(sample)) return pb_ntc_avg_mean(avg);
+    avg->samples[avg->idx] = sample;
+    avg->idx = (avg->idx + 1) % PB_NTC_AVG_WINDOW;
+    if (avg->count < PB_NTC_AVG_WINDOW) avg->count++;
+    return pb_ntc_avg_mean(avg);
+}
+
 // Take one calibrated reading of the given channel. Returns the status; on
 // PB_NTC_OK *out_c holds the INSTANTANEOUS temperature in C (NAN on any fault),
 // so safety cutoffs act on the freshest sample. A successful read also feeds the
@@ -67,8 +111,10 @@ pb_ntc_status_t pb_ntc_read(pb_ntc_channel_t ch, float *out_c);
 // the first read). Lets callers report/emit sensor state without re-reading.
 pb_ntc_status_t pb_ntc_last_status(pb_ntc_channel_t ch);
 
-// Latest smoothed temperature (5-sample moving average, for display/telemetry).
-// NAN if no valid reading yet. Fed by pb_ntc_read on each OK sample.
+// Latest smoothed temperature (5-sample moving average). Used for display and
+// for chamber set-point regulation. NAN if no valid reading yet. Safety cutoffs
+// and open/short detection use pb_ntc_read(), not this value. Fed by pb_ntc_read
+// on each OK sample.
 float pb_ntc_smoothed_c(pb_ntc_channel_t ch);
 
 // --- Per-channel temperature calibration (SAFETY-BOUNDED) -------------------

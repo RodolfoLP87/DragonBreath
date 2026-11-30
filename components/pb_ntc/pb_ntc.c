@@ -23,8 +23,9 @@ static const char *TAG = "pb_ntc";
 // Stored as centi-°C, hard-clamped to ±(PB_NTC_OFFSET_MAX_C*100). Written by the
 // HTTP task and read by the control task on every sample, so it is atomic. The
 // offset is added to every OK reading BEFORE it feeds the moving-average filter,
-// so pb_ntc_read() (instantaneous, used by the cutoffs) and pb_ntc_smoothed_c()
-// (display/control) both return the one calibrated value. Raw-count fault
+// so pb_ntc_read() (instantaneous, used by the cutoffs and open/short detection)
+// and pb_ntc_smoothed_c() (display and chamber regulation) both return the one
+// calibrated value. Raw-count fault
 // thresholds are unaffected — calibration cannot touch the fail-closed logic.
 #define PB_NTC_NVS_NS       "app_nvs"
 #define PB_NTC_KEY_OFF_CH   "ntc_off_ch"    // i32 centi-°C, chamber
@@ -199,6 +200,8 @@ pb_ntc_status_t pb_ntc_last_status(pb_ntc_channel_t ch)
 
 float pb_ntc_smoothed_c(pb_ntc_channel_t ch)
 {
+    // HIL injects a clean temperature, so there is no ADC spike to average.
+    // Production builds return the 5-sample mean from pb_ntc_avg_mean().
     if (!s_ready || ch < PB_NTC_CHAMBER || ch > PB_NTC_PTC) return NAN;
     int source = ntc_source_index(ch);
     taskENTER_CRITICAL(&s_hil_mux);
@@ -224,9 +227,8 @@ int pb_ntc_rref_kohm(void) { return 82; }
 // So the standard 3.3 V rail is the right constant, no fudge factor. TODO: for a
 // rigorous absolute check, compare against a probe co-located with the NTC at a
 // steady drying temp.
-// PB_NTC_VSUPPLY_V and the raw-count fault thresholds now live in pb_ntc.h so the
-// pure pb_ntc_classify() helper and this read path share one definition.
-#define PB_AVG_WINDOW     5
+// PB_NTC_VSUPPLY_V, the raw-count fault thresholds, and PB_NTC_AVG_WINDOW live in
+// pb_ntc.h so the pure helpers and this read path share one definition.
 
 // R/T table, reverse-engineered verbatim from DROM @0x3c0e6638.
 // Index i corresponds to temperature (PB_RT_TEMP_BASE + i) degrees C.
@@ -253,10 +255,8 @@ static adc_cali_handle_t s_cali[2];
 static int s_rref_kohm;
 static bool s_ready;
 
-// moving-average state per channel
-static float s_win[2][PB_AVG_WINDOW];
-static int   s_win_cnt[2];
-static int   s_win_idx[2];
+// moving-average state per channel (host-tested pb_ntc_avg_*)
+static pb_ntc_avg_t s_avg[2];
 static pb_ntc_status_t s_last_status[2] = { PB_NTC_UNINIT, PB_NTC_UNINIT };
 
 static const adc_channel_t s_chan[2] = { PB_ADC_CH_CHAMBER, PB_ADC_CH_PTC };
@@ -276,16 +276,6 @@ static float rntc_to_temp_c(float r_kohm)
         }
     }
     return NAN; // unreachable
-}
-
-static float push_average(pb_ntc_channel_t ch, float v)
-{
-    s_win[ch][s_win_idx[ch]] = v;
-    s_win_idx[ch] = (s_win_idx[ch] + 1) % PB_AVG_WINDOW;
-    if (s_win_cnt[ch] < PB_AVG_WINDOW) s_win_cnt[ch]++;
-    float sum = 0.0f;
-    for (int i = 0; i < s_win_cnt[ch]; i++) sum += s_win[ch][i];
-    return sum / (float)s_win_cnt[ch];
 }
 
 esp_err_t pb_ntc_init(void)
@@ -316,8 +306,7 @@ esp_err_t pb_ntc_init(void)
             ESP_LOGE(TAG, "cali init failed on ch%d: %s", i, esp_err_to_name(err));
             return err;
         }
-        s_win_cnt[i] = 0;
-        s_win_idx[i] = 0;
+        pb_ntc_avg_reset(&s_avg[i]);
     }
     s_ready = true;
     ESP_LOGI(TAG, "init ok (Rref=%d kOhm, Vsupply=%.2f V)", s_rref_kohm, PB_NTC_VSUPPLY_V);
@@ -330,10 +319,10 @@ esp_err_t pb_ntc_init(void)
 int pb_ntc_rref_kohm(void) { return s_rref_kohm; }
 
 // Returns the INSTANTANEOUS temperature in *out_c (NAN on any fault) so the
-// heater over-temp cutoffs act on the freshest sample, not a lagged average.
-// A successful read still feeds the moving-average filter that backs
-// pb_ntc_smoothed_c() (used for display/telemetry). The per-channel status is
-// latched for pb_ntc_last_status().
+// heater over-temp cutoffs and open/short detection act on the freshest sample,
+// not a lagged average. A successful read still feeds the moving-average filter
+// that backs pb_ntc_smoothed_c() (display and chamber regulation). The
+// per-channel status is latched for pb_ntc_last_status().
 pb_ntc_status_t pb_ntc_read(pb_ntc_channel_t ch, float *out_c)
 {
     if (ch < PB_NTC_CHAMBER || ch > PB_NTC_PTC) {
@@ -356,7 +345,7 @@ pb_ntc_status_t pb_ntc_read(pb_ntc_channel_t ch, float *out_c)
         float r_kohm = (float)s_rref_kohm * v / (PB_NTC_VSUPPLY_V - v);
         t = rntc_to_temp_c(r_kohm);
         t += ntc_offset_c(ch);                        // apply calibration offset
-        push_average(ch, t);                          // feed the display filter
+        pb_ntc_avg_push(&s_avg[ch], t);               // feed regulation + display
         st = PB_NTC_OK;
     } while (0);
 
@@ -369,10 +358,8 @@ pb_ntc_status_t pb_ntc_last_status(pb_ntc_channel_t ch) { return s_last_status[c
 
 float pb_ntc_smoothed_c(pb_ntc_channel_t ch)
 {
-    if (!s_ready || s_win_cnt[ch] == 0) return NAN;
-    float sum = 0.0f;
-    for (int i = 0; i < s_win_cnt[ch]; i++) sum += s_win[ch][i];
-    return sum / (float)s_win_cnt[ch];
+    if (!s_ready || ch < PB_NTC_CHAMBER || ch > PB_NTC_PTC) return NAN;
+    return pb_ntc_avg_mean(&s_avg[ch]);
 }
 
 #endif
